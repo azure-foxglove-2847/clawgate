@@ -1,0 +1,16 @@
+{
+  "models": {
+    "providers": {
+      "kilo": {
+        "baseUrl": "https://ai-gateway.kilo.ai/api/v1",
+        "api": "openai-completions",
+        "auth": "none",
+        "models": [
+          { "id": "recursive/flint-v1.1:free", "name": "Flint Free", "contextWindow": 128000, "maxTokens": 8192 }
+        ]
+      }
+    }
+  },
+  "agents": { "defaults": { "model": { "primary": "kilo/recursive/flint-v1.1:free" }, "workspace": "~/.openclaw/workspace" } },
+  "gateway": { "mode": "local", "bind": "loopback" }
+}

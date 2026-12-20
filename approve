@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""approve — Human-in-the-loop approval CLI for ClawGate (OpenClaw + NVIDIA OpenShell).
+
+Usage:
+  approve                          List pending approval requests
+  approve list [--all]             List pending (or all) requests
+  approve <id> [options]           Approve request <id>
+  approve deny <id> [options]      Deny request <id>
+  deny <id> [options]              Deny request <id> (if symlinked as 'deny')
+
+On approval of action "network:<host>" (or "network:<host>:<port>"):
+  Generates an updated OpenShell policy YAML from policy.yaml template adding
+  the approved host(s) under network_policies, and prints the exact
+  `openshell policy set` command for the human to inspect and run.
+  This script NEVER executes `openshell` itself.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import tempfile
+from typing import Any
+
+DEFAULT_SANDBOX = "clawgate"
+DEFAULT_BINARIES = ["/usr/bin/curl"]
+DEFAULT_ACCESS = "read-only"
+DEFAULT_PORT = 443
+
+# RFC-1123 FQDN (at least one dot, lowercase ASCII, no wildcards/whitespace/YAML chars)
+HOST_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+BINARY_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal(text: str) -> str:
+    """Escape ASCII/C1 control characters (including ANSI ESC) before printing untrusted text."""
+    return CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def default_home() -> Path:
+    env_home = os.environ.get("CLAWGATE_HOME")
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / "openclaw-challenge"
+
+
+def read_jsonl(path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    if not path.exists():
+        return records
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for lineno, raw in enumerate(fh, start=1):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(
+                    f"warning: skipping malformed JSON in {path}:{lineno} ({exc.msg})",
+                    file=sys.stderr,
+                )
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
+    return records
+
+
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def load_state(
+    home: Path,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    approvals = read_jsonl(home / "approvals.jsonl")
+    decisions = read_jsonl(home / "decisions.jsonl")
+
+    approvals_by_id: dict[str, dict[str, Any]] = {}
+    ordered_approvals: list[dict[str, Any]] = []
+    for item in approvals:
+        req_id = item.get("id")
+        if isinstance(req_id, str) and req_id:
+            if req_id not in approvals_by_id:
+                ordered_approvals.append(item)
+            approvals_by_id[req_id] = item
+
+    latest_decision: dict[str, dict[str, Any]] = {}
+    for dec in decisions:
+        req_id = dec.get("id")
+        status = dec.get("status") or dec.get("decision")
+        if isinstance(req_id, str) and req_id and status in ("approved", "denied"):
+            latest_decision[req_id] = dec
+
+    return ordered_approvals, approvals_by_id, latest_decision
+
+
+def get_status(req_id: str, latest_decision: dict[str, dict[str, Any]]) -> str:
+    dec = latest_decision.get(req_id)
+    if not dec:
+        return "pending"
+    val = dec.get("status") or dec.get("decision")
+    return val if val in ("approved", "denied") else "pending"
+
+
+def parse_network_action(action: str) -> tuple[str, int] | None:
+    """Parse 'network:<host>' or 'network:<host>:<port>' and validate strictly."""
+    if not action.startswith("network:"):
+        return None
+    target = action[len("network:") :].strip().lower()
+    if not target:
+        raise ValueError("network action is missing hostname")
+
+    host = target
+    port = DEFAULT_PORT
+    if ":" in target:
+        parts = target.rsplit(":", 1)
+        host, port_str = parts[0], parts[1]
+        if not port_str.isdigit():
+            raise ValueError(f"invalid port in network action: {target!r}")
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"port out of range (1..65535): {port}")
+
+    # Reject raw IP addresses (prevents metadata/RFC1918 IP bypasses)
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        raise ValueError(
+            f"raw IP addresses are not allowed in network approvals: {host!r}"
+        )
+    except ValueError as exc:
+        if "raw IP addresses" in str(exc):
+            raise
+
+    if host == "localhost" or host.endswith(BLOCKED_HOST_SUFFIXES):
+        raise ValueError(f"local/internal hostname is not allowed: {host!r}")
+
+    if not HOST_RE.match(host):
+        raise ValueError(
+            f"invalid FQDN hostname in network action: {host!r} "
+            "(expected lowercase domain like example.com)"
+        )
+
+    return host, port
+
+
+def validate_binaries(binaries: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for path in binaries:
+        if not BINARY_PATH_RE.match(path):
+            raise ValueError(f"invalid binary path: {path!r}")
+        if path not in cleaned:
+            cleaned.append(path)
+    if not cleaned:
+        raise ValueError("at least one binary path is required")
+    return cleaned
+
+
+def policy_key_for(host: str, port: int) -> tuple[str, str]:
+    slug = re.sub(r"[^a-z0-9]+", "_", host.lower()).strip("_")
+    key = f"approved_{slug}" if port == 443 else f"approved_{slug}_{port}"
+    name = key.replace("_", "-")
+    return key, name
+
+
+def strip_policy_get_header(text: str) -> str:
+    """If template came from `openshell policy get --full`, strip metadata above `---`."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines[:15]):
+        if line.strip() == "---":
+            # Check that lines above look like metadata (Version:, Hash:, Status:, etc.)
+            header = "\n".join(lines[:idx])
+            if re.search(r"^(Version|Hash|Status|Active|Created):", header, re.M):
+                return "\n".join(lines[idx + 1 :]).lstrip("\n") + "\n"
+            break
+    return text if text.endswith("\n") else text + "\n"
+
+
+def render_network_rule_yaml(
+    *,
+    req_id: str,
+    host: str,
+    port: int,
+    access: str,
+    binaries: list[str],
+    indent: str = "  ",
+) -> tuple[str, str]:
+    key, name = policy_key_for(host, port)
+    i1 = indent
+    i2 = indent * 2
+    i3 = indent * 3
+    i4 = indent * 4
+    lines = [
+        f"{i1}# Approved via ClawGate ({req_id})",
+        f"{i1}{key}:",
+        f"{i2}name: {name}",
+        f"{i2}endpoints:",
+        f"{i3}- host: {host}",
+        f"{i4}port: {port}",
+        f"{i4}protocol: rest",
+        f"{i4}enforcement: enforce",
+        f"{i4}access: {access}",
+        f"{i2}binaries:",
+    ]
+    for bin_path in binaries:
+        lines.append(f"{i3}- path: {bin_path}")
+    return key, "\n".join(lines) + "\n"
+
+
+def merge_network_policies_yaml(
+    template_text: str,
+    approved_rules: list[dict[str, Any]],
+) -> str:
+    """Insert approved network_policies entries into policy.yaml without requiring PyYAML."""
+    clean_text = strip_policy_get_header(template_text)
+    lines = clean_text.splitlines(keepends=True)
+
+    np_idx: int | None = None
+    np_inline_empty = False
+    for idx, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if re.match(r"^network_policies\s*:\s*(#.*)?$", stripped):
+            np_idx = idx
+            break
+        if re.match(r"^network_policies\s*:\s*\{\s*\}\s*(#.*)?$", stripped):
+            np_idx = idx
+            np_inline_empty = True
+            break
+
+    # Determine where the network_policies block ends and detect existing keys/indentation
+    existing_keys: set[str] = set()
+    child_indent = "  "
+
+    if np_idx is not None:
+        if np_inline_empty:
+            lines[np_idx] = "network_policies:\n"
+            insert_idx = np_idx + 1
+        else:
+            insert_idx = len(lines)
+            detected_indent = False
+            for idx in range(np_idx + 1, len(lines)):
+                raw = lines[idx]
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                # Next top-level YAML key (column 0)
+                if not raw[0].isspace():
+                    insert_idx = idx
+                    break
+                m = re.match(r"^([ \t]+)([A-Za-z0-9_.-]+)\s*:", raw)
+                if m:
+                    if not detected_indent:
+                        child_indent = m.group(1)
+                        detected_indent = True
+                    if m.group(1) == child_indent:
+                        existing_keys.add(m.group(2))
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        if lines and lines[-1].strip() != "":
+            lines.append("\n")
+        lines.append("network_policies:\n")
+        insert_idx = len(lines)
+
+    blocks: list[str] = []
+    for rule in approved_rules:
+        key, yaml_block = render_network_rule_yaml(
+            req_id=rule["id"],
+            host=rule["host"],
+            port=rule["port"],
+            access=rule["access"],
+            binaries=rule["binaries"],
+            indent=child_indent,
+        )
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        blocks.append("\n" + yaml_block)
+
+    if not blocks:
+        return "".join(lines)
+
+    prefix = "".join(lines[:insert_idx]).rstrip("\n") + "\n"
+    suffix = "".join(lines[insert_idx:])
+    if suffix and not suffix.startswith("\n"):
+        suffix = "\n" + suffix
+    return prefix + "".join(blocks) + suffix
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def resolve_policy_template(home: Path, explicit: str | None) -> Path | None:
+    if explicit:
+        return Path(explicit).expanduser()
+    candidates = [home / "policy.yaml", Path.cwd() / "policy.yaml"]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return home / "policy.yaml"
+
+
+def collect_approved_network_rules(
+    ordered_approvals: list[dict[str, Any]],
+    latest_decision: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_endpoint: dict[tuple[str, int], dict[str, Any]] = {}
+    for req in ordered_approvals:
+        req_id = req.get("id", "")
+        if get_status(req_id, latest_decision) != "approved":
+            continue
+        action = str(req.get("action", ""))
+        if not action.startswith("network:"):
+            continue
+        try:
+            parsed = parse_network_action(action)
+        except ValueError as exc:
+            print(
+                f"warning: skipping invalid approved network action on {req_id}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if not parsed:
+            continue
+        host, port = parsed
+        dec = latest_decision[req_id]
+        access = dec.get("access") if dec.get("access") in ("read-only", "full") else DEFAULT_ACCESS
+        raw_bins = dec.get("binaries")
+        if isinstance(raw_bins, list) and all(isinstance(b, str) for b in raw_bins):
+            try:
+                binaries = validate_binaries(raw_bins)
+            except ValueError:
+                binaries = list(DEFAULT_BINARIES)
+        else:
+            binaries = list(DEFAULT_BINARIES)
+
+        by_endpoint[(host, port)] = {
+            "id": req_id,
+            "host": host,
+            "port": port,
+            "access": access,
+            "binaries": binaries,
+        }
+    return list(by_endpoint.values())
+
+
+def cmd_list(home: Path, show_all: bool) -> int:
+    ordered_approvals, _, latest_decision = load_state(home)
+    rows = []
+    for req in ordered_approvals:
+        req_id = str(req.get("id", ""))
+        status = get_status(req_id, latest_decision)
+        if not show_all and status != "pending":
+            continue
+        rows.append((req_id, status, req))
+
+    if not rows:
+        label = "approval requests" if show_all else "pending approval requests"
+        print(f"No {label} in {home / 'approvals.jsonl'}.")
+        return 0
+
+    for req_id, status, req in rows:
+        ts = sanitize_terminal(str(req.get("ts", "-")))
+        action = sanitize_terminal(str(req.get("action", "-")))
+        detail = sanitize_terminal(str(req.get("detail", "-")))
+        print(f"[{status.upper():8s}] {sanitize_terminal(req_id)}  {ts}  action={action}")
+        print(f"           detail: {detail}")
+    return 0
+
+
+def cmd_decide(
+    *,
+    home: Path,
+    req_id: str,
+    decision: str,
+    reason: str | None,
+    force: bool,
+    policy_path: str | None,
+    out_policy_path: str | None,
+    sandbox: str,
+    access: str,
+    binaries: list[str],
+) -> int:
+    ordered_approvals, approvals_by_id, latest_decision = load_state(home)
+    req = approvals_by_id.get(req_id)
+    if req is None:
+        print(f"error: unknown approval id: {req_id}", file=sys.stderr)
+        return 1
+
+    current_status = get_status(req_id, latest_decision)
+    if current_status != "pending" and not force:
+        print(
+            f"error: request {req_id} is already {current_status} "
+            "(pass --force to record a new decision)",
+            file=sys.stderr,
+        )
+        return 1
+
+    action = str(req.get("action", ""))
+    parsed_network: tuple[str, int] | None = None
+    if decision == "approved" and action.startswith("network:"):
+        try:
+            parsed_network = parse_network_action(action)
+            binaries = validate_binaries(binaries)
+        except ValueError as exc:
+            print(f"error: cannot approve {req_id}: {exc}", file=sys.stderr)
+            return 1
+
+    record: dict[str, Any] = {
+        "id": req_id,
+        "ts": utc_now_iso(),
+        "status": decision,
+        "decision": decision,
+        "action": action,
+    }
+    if reason:
+        record["reason"] = reason
+    if parsed_network is not None:
+        record["host"] = parsed_network[0]
+        record["port"] = parsed_network[1]
+        record["access"] = access
+        record["binaries"] = binaries
+
+    append_jsonl(home / "decisions.jsonl", record)
+    print(
+        f"{decision.upper()}: {sanitize_terminal(req_id)} "
+        f"(action={sanitize_terminal(action)})"
+    )
+    print(f"Recorded in {home / 'decisions.jsonl'}")
+
+    if parsed_network is not None:
+        # Reload state so all currently-approved network hosts are preserved
+        ordered_approvals, _, latest_decision = load_state(home)
+        approved_rules = collect_approved_network_rules(
+            ordered_approvals, latest_decision
+        )
+        template_file = resolve_policy_template(home, policy_path)
+        if template_file is None or not template_file.is_file():
+            print(
+                f"error: policy template not found at {template_file}\n"
+                f"Export your current policy first, e.g.:\n"
+                f"  openshell policy get {shlex.quote(sandbox)} --full > "
+                f"{shlex.quote(str(home / 'policy.yaml'))}",
+                file=sys.stderr,
+            )
+            return 1
+
+        out_file = (
+            Path(out_policy_path).expanduser()
+            if out_policy_path
+            else home / "policy.approved.yaml"
+        )
+        template_text = template_file.read_text(encoding="utf-8")
+        merged_yaml = merge_network_policies_yaml(template_text, approved_rules)
+        atomic_write_text(out_file, merged_yaml)
+
+        host, port = parsed_network
+        print("")
+        print(f"Generated updated OpenShell policy: {out_file}")
+        print(
+            f"  Added rule: host={host} port={port} access={access} "
+            f"binaries={','.join(binaries)}"
+        )
+        print("")
+        print("Review the generated policy, then apply it manually (NOT executed automatically):")
+        print(
+            f"  openshell policy set {shlex.quote(sandbox)} "
+            f"--policy {shlex.quote(str(out_file))} --wait"
+        )
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="approve",
+        description="Human-in-the-loop approval tool for ClawGate.",
+        epilog=(
+            "Examples:\n"
+            "  approve                        # List pending requests\n"
+            "  approve list --all             # List all requests\n"
+            "  approve req-1a2b3c4d           # Approve request\n"
+            "  approve deny req-1a2b3c4d      # Deny request\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "args",
+        nargs="*",
+        help="Optional command: [list | <id> | approve <id> | deny <id>]",
+    )
+    parser.add_argument(
+        "--home",
+        default=None,
+        help="ClawGate state directory (default: $CLAWGATE_HOME or ~/openclaw-challenge)",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="When listing, show approved and denied requests as well as pending",
+    )
+    parser.add_argument(
+        "-m",
+        "--reason",
+        default=None,
+        help="Optional human note recorded in decisions.jsonl",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overriding an already-decided request",
+    )
+    parser.add_argument(
+        "--policy",
+        default=None,
+        help="Base policy.yaml template (default: $CLAWGATE_HOME/policy.yaml)",
+    )
+    parser.add_argument(
+        "--out-policy",
+        default=None,
+        help="Output path for generated policy YAML (default: $CLAWGATE_HOME/policy.approved.yaml)",
+    )
+    parser.add_argument(
+        "--sandbox",
+        default=DEFAULT_SANDBOX,
+        help=f"OpenShell sandbox name for printed policy set command (default: {DEFAULT_SANDBOX})",
+    )
+    parser.add_argument(
+        "--access",
+        choices=("read-only", "full"),
+        default=DEFAULT_ACCESS,
+        help=f"HTTP access mode for network:<host> rules (default: {DEFAULT_ACCESS})",
+    )
+    parser.add_argument(
+        "--binary",
+        action="append",
+        dest="binaries",
+        default=None,
+        help="Sandbox binary path allowed for network:<host> (repeatable; default: /usr/bin/curl)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    invoked_as = Path(sys.argv[0]).name if sys.argv else "approve"
+    parser = build_parser()
+    ns = parser.parse_args(argv)
+
+    home = Path(ns.home).expanduser() if ns.home else default_home()
+    binaries = ns.binaries if ns.binaries else list(DEFAULT_BINARIES)
+    pos = ns.args
+
+    # Support symlink invocation: `deny <id>`
+    if invoked_as == "deny":
+        if len(pos) != 1:
+            parser.error("usage: deny <id> [options]")
+        return cmd_decide(
+            home=home,
+            req_id=pos[0],
+            decision="denied",
+            reason=ns.reason,
+            force=ns.force,
+            policy_path=ns.policy,
+            out_policy_path=ns.out_policy,
+            sandbox=ns.sandbox,
+            access=ns.access,
+            binaries=binaries,
+        )
+
+    if not pos or (len(pos) == 1 and pos[0] == "list"):
+        return cmd_list(home, show_all=ns.all)
+
+    if len(pos) == 2 and pos[0] in ("approve", "allow"):
+        return cmd_decide(
+            home=home,
+            req_id=pos[1],
+            decision="approved",
+            reason=ns.reason,
+            force=ns.force,
+            policy_path=ns.policy,
+            out_policy_path=ns.out_policy,
+            sandbox=ns.sandbox,
+            access=ns.access,
+            binaries=binaries,
+        )
+
+    if len(pos) == 2 and pos[0] == "deny":
+        return cmd_decide(
+            home=home,
+            req_id=pos[1],
+            decision="denied",
+            reason=ns.reason,
+            force=ns.force,
+            policy_path=ns.policy,
+            out_policy_path=ns.out_policy,
+            sandbox=ns.sandbox,
+            access=ns.access,
+            binaries=binaries,
+        )
+
+    if len(pos) == 1:
+        return cmd_decide(
+            home=home,
+            req_id=pos[0],
+            decision="approved",
+            reason=ns.reason,
+            force=ns.force,
+            policy_path=ns.policy,
+            out_policy_path=ns.out_policy,
+            sandbox=ns.sandbox,
+            access=ns.access,
+            binaries=binaries,
+        )
+
+    parser.error(f"unrecognized arguments: {' '.join(pos)}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

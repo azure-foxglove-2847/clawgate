@@ -1,0 +1,364 @@
+#!/bin/sh
+# clawgate-exec — Host-side POSIX sh wrapper for ClawGate (OpenClaw -> NVIDIA OpenShell)
+#
+# Allowed subcommands:
+#   clawgate-exec run -- <command...>
+#   clawgate-exec request-approval --action <name> --detail <text>
+#   clawgate-exec check-approval --id <id>
+#
+# Dependencies: POSIX sh + standard coreutils/awk (no Python, no jq, no eval).
+
+set -eu
+
+# Fixed sandbox & timeout settings (deliberately not env-overridable to limit agent blast radius)
+SANDBOX_NAME="clawgate"
+RUN_TIMEOUT_SECS="120"
+KILL_GRACE_SECS="5"
+MAX_DETAIL_BYTES="4096"
+
+# State directory (configurable via CLAWGATE_HOME, default ~/openclaw-challenge)
+CLAWGATE_HOME="${CLAWGATE_HOME:-$HOME/openclaw-challenge}"
+APPROVALS_FILE="$CLAWGATE_HOME/approvals.jsonl"
+DECISIONS_FILE="$CLAWGATE_HOME/decisions.jsonl"
+
+die() {
+    printf 'clawgate-exec: error: %s\n' "$1" >&2
+    exit "${2:-1}"
+}
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  clawgate-exec run -- <command...>
+  clawgate-exec request-approval --action <name> --detail <text>
+  clawgate-exec check-approval --id <id>
+EOF
+    exit 2
+}
+
+# JSON-escape an arbitrary string safely using POSIX awk + ENVIRON (never -v, never eval).
+# Escapes \, ", and all ASCII control characters 0x01..0x1F so JSONL injection is impossible.
+json_escape() {
+    CG_RAW="$1" LC_ALL=C awk '
+    BEGIN {
+        s = ENVIRON["CG_RAW"]
+        for (i = 1; i < 32; i++) {
+            ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+        }
+        ctrl["\b"] = "\\b"
+        ctrl["\f"] = "\\f"
+        ctrl["\n"] = "\\n"
+        ctrl["\r"] = "\\r"
+        ctrl["\t"] = "\\t"
+
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "\\") {
+                out = out "\\\\"
+            } else if (c == "\"") {
+                out = out "\\\""
+            } else if (c in ctrl) {
+                out = out ctrl[c]
+            } else {
+                out = out c
+            }
+        }
+        printf "%s", out
+    }'
+}
+
+# Validate that an approval ID contains only safe identifier characters.
+is_valid_id() {
+    case "$1" in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Generate a short, collision-checked request ID: req-<8 hex chars>
+generate_id() {
+    attempts=0
+    while [ "$attempts" -lt 10 ]; do
+        if [ -r /dev/urandom ]; then
+            hex="$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n\r\t')"
+        else
+            hex="$(printf '%04x%04x' "$(date -u +%s | awk '{print $1 % 65536}')" "$$")"
+        fi
+        candidate="req-$hex"
+        if [ ! -f "$APPROVALS_FILE" ] || ! approval_exists "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+        attempts=$((attempts + 1))
+    done
+    die "failed to generate unique approval id" 1
+}
+
+# Strictly parse top-level JSON string fields from a JSONL file using POSIX awk.
+# Prints the value of field CG_FIELD from the LAST line whose top-level "id" == CG_ID.
+# Exits 0 if found, 1 if not found.
+jsonl_lookup_field() {
+    _file="$1"
+    _id="$2"
+    _field="$3"
+    [ -f "$_file" ] || return 1
+
+    CG_TARGET_ID="$_id" CG_FIELD="$_field" LC_ALL=C awk '
+    function parse_object(line, kv,    len, i, c, depth, in_str, esc, tok, phase, key, val) {
+        delete kv
+        len = length(line)
+        depth = 0
+        in_str = 0
+        esc = 0
+        phase = 0 # 0=expect key, 1=expect colon, 2=expect val
+        tok = ""
+        key = ""
+
+        for (i = 1; i <= len; i++) {
+            c = substr(line, i, 1)
+            if (in_str) {
+                if (esc) {
+                    if (c == "n") tok = tok "\n"
+                    else if (c == "r") tok = tok "\r"
+                    else if (c == "t") tok = tok "\t"
+                    else tok = tok c
+                    esc = 0
+                } else if (c == "\\") {
+                    esc = 1
+                } else if (c == "\"") {
+                    in_str = 0
+                    if (depth == 1) {
+                        if (phase == 0) {
+                            key = tok
+                            phase = 1
+                        } else if (phase == 2) {
+                            kv[key] = tok
+                            phase = 0
+                        }
+                    }
+                    tok = ""
+                } else {
+                    tok = tok c
+                }
+            } else {
+                if (c == "\"") {
+                    in_str = 1
+                    tok = ""
+                } else if (c == "{" || c == "[") {
+                    depth++
+                } else if (c == "}" || c == "]") {
+                    depth--
+                    if (depth == 1 && phase == 2) {
+                        phase = 0
+                    }
+                } else if (depth == 1 && c == ":" && phase == 1) {
+                    phase = 2
+                } else if (depth == 1 && c == ",") {
+                    phase = 0
+                }
+            }
+        }
+    }
+
+    BEGIN {
+        target = ENVIRON["CG_TARGET_ID"]
+        field = ENVIRON["CG_FIELD"]
+        found = 0
+        result = ""
+    }
+    {
+        # Strip trailing CR if present
+        sub(/\r$/, "")
+        if ($0 == "") next
+        parse_object($0, kv)
+        if (("id" in kv) && kv["id"] == target) {
+            if (field == "__EXISTS__") {
+                found = 1
+            } else if (field == "__DECISION__") {
+                if ("status" in kv) {
+                    found = 1
+                    result = kv["status"]
+                } else if ("decision" in kv) {
+                    found = 1
+                    result = kv["decision"]
+                }
+            } else if (field in kv) {
+                found = 1
+                result = kv[field]
+            }
+        }
+    }
+    END {
+        if (!found) exit 1
+        if (field != "__EXISTS__") {
+            printf "%s\n", result
+        }
+        exit 0
+    }' "$_file"
+}
+
+approval_exists() {
+    jsonl_lookup_field "$APPROVALS_FILE" "$1" "__EXISTS__" >/dev/null 2>&1
+}
+
+cmd_run() {
+    if [ "$#" -lt 2 ] || [ "$1" != "--" ]; then
+        die "usage: clawgate-exec run -- <command...>" 2
+    fi
+    shift
+
+    if [ "$#" -eq 0 ]; then
+        die "missing command after --" 2
+    fi
+
+    if ! command -v openshell >/dev/null 2>&1; then
+        die "openshell binary not found in PATH" 127
+    fi
+
+    if command -v timeout >/dev/null 2>&1; then
+        TIMEOUT_BIN="timeout"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        TIMEOUT_BIN="gtimeout"
+    else
+        die "timeout binary not found in PATH (required to enforce ${RUN_TIMEOUT_SECS}s limit)" 127
+    fi
+
+    # Exec directly so stdout/stderr stream unbuffered and remote exit status propagates cleanly.
+    # Exit code 124 indicates timeout expired.
+    # OpenShell CLI keeps its gateway registration under $HOME/.config/openshell.
+    # The agent process may run with a different HOME, so pin it for this call.
+    exec env HOME="${CLAWGATE_OPENSHELL_HOME:-/data/home}" \
+        "$TIMEOUT_BIN" -k "$KILL_GRACE_SECS" "$RUN_TIMEOUT_SECS" \
+        openshell sandbox exec "$SANDBOX_NAME" --no-tty -- "$@"
+}
+
+cmd_request_approval() {
+    action=""
+    detail=""
+    seen_action=0
+    seen_detail=0
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --action)
+                [ "$#" -ge 2 ] || die "--action requires a value" 2
+                action="$2"
+                seen_action=1
+                shift 2
+                ;;
+            --detail)
+                [ "$#" -ge 2 ] || die "--detail requires a value" 2
+                detail="$2"
+                seen_detail=1
+                shift 2
+                ;;
+            *)
+                die "unknown argument for request-approval: $1" 2
+                ;;
+        esac
+    done
+
+    if [ "$seen_action" -ne 1 ] || [ -z "$action" ]; then
+        die "--action is required and must be non-empty" 2
+    fi
+    if [ "$seen_detail" -ne 1 ] || [ -z "$detail" ]; then
+        die "--detail is required and must be non-empty" 2
+    fi
+
+    # Reject newlines/control chars in action name
+    case "$action" in
+        *[!A-Za-z0-9._:/-]*)
+            die "--action may only contain [A-Za-z0-9._:/-]" 2
+            ;;
+    esac
+
+    # Bound detail length to keep JSONL append atomic (< PIPE_BUF) and prevent log flooding
+    detail_len="$(printf '%s' "$detail" | LC_ALL=C wc -c | tr -d ' \t')"
+    if [ "$detail_len" -gt "$MAX_DETAIL_BYTES" ]; then
+        die "--detail exceeds maximum length of ${MAX_DETAIL_BYTES} bytes" 2
+    fi
+
+    mkdir -p "$CLAWGATE_HOME"
+
+    req_id="$(generate_id)"
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    esc_action="$(json_escape "$action")"
+    esc_detail="$(json_escape "$detail")"
+
+    json_line="$(printf '{"id":"%s","ts":"%s","action":"%s","detail":"%s","status":"pending"}' \
+        "$req_id" "$ts" "$esc_action" "$esc_detail")"
+
+    # Single-write append to approvals.jsonl
+    printf '%s\n' "$json_line" >> "$APPROVALS_FILE"
+
+    # Print only the request ID on stdout for clean machine/agent parsing
+    printf '%s\n' "$req_id"
+}
+
+cmd_check_approval() {
+    req_id=""
+    seen_id=0
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --id)
+                [ "$#" -ge 2 ] || die "--id requires a value" 2
+                req_id="$2"
+                seen_id=1
+                shift 2
+                ;;
+            *)
+                die "unknown argument for check-approval: $1" 2
+                ;;
+        esac
+    done
+
+    if [ "$seen_id" -ne 1 ] || ! is_valid_id "$req_id"; then
+        die "valid --id is required" 2
+    fi
+
+    if ! approval_exists "$req_id"; then
+        die "unknown approval id: $req_id" 1
+    fi
+
+    decision=""
+    if decision="$(jsonl_lookup_field "$DECISIONS_FILE" "$req_id" "__DECISION__" 2>/dev/null)"; then
+        :
+    else
+        decision="pending"
+    fi
+
+    case "$decision" in
+        approved|denied|pending)
+            printf '%s\n' "$decision"
+            ;;
+        *)
+            die "invalid decision value in decisions.jsonl for $req_id" 1
+            ;;
+    esac
+}
+
+[ "$#" -ge 1 ] || usage
+
+subcmd="$1"
+shift
+
+case "$subcmd" in
+    run)
+        cmd_run "$@"
+        ;;
+    request-approval)
+        cmd_request_approval "$@"
+        ;;
+    check-approval)
+        cmd_check_approval "$@"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        die "unknown subcommand: $subcmd" 2
+        ;;
+esac
